@@ -13,7 +13,7 @@ use browseros_core::{
     screenshot::{ScreenshotCaptureOptions, ScreenshotFormat, Viewport},
 };
 use futures_util::{
-    future::BoxFuture,
+    future::{BoxFuture, join_all},
     stream::{FuturesUnordered, StreamExt},
 };
 use serde_json::{Value, json};
@@ -27,6 +27,9 @@ const EVAL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Per-child-iframe inspection timeout during frame enumeration so a hung third-party or ad
 /// iframe cannot starve readable sibling iframes past a caller's detection budget.
 const CHILD_FRAME_TIMEOUT: Duration = Duration::from_millis(750);
+/// The parent's answer to "is this frame still yours?" is one in-process lookup; a parent slower
+/// than this leaves the frame unread, as if it were never asked.
+const LEFT_PAGE_TIMEOUT: Duration = Duration::from_millis(150);
 /// Maximum concurrent child iframe inspections / child OOPIF DOM reads during frame enumeration.
 const MAX_CONCURRENT_CHILD_FRAMES: usize = 16;
 // Turnstile overlays a transparent input on its visible checkbox.
@@ -61,6 +64,9 @@ fn scan_nonce() -> String {
 pub struct FrameList {
     pub frames: Vec<FrameRef>,
     pub complete: bool,
+    /// A frame its parent listed left the page before it was read; a new frame may have taken
+    /// its place after this list.
+    pub left: bool,
 }
 
 pub trait CaptchaPage: Send + Sync {
@@ -78,6 +84,7 @@ pub trait CaptchaPage: Send + Sync {
             Ok(FrameList {
                 frames: self.frames().await?,
                 complete: true,
+                left: false,
             })
         }
     }
@@ -239,7 +246,10 @@ impl LivePage {
     async fn child_frame(&self, id: &str) -> Result<(ProtocolSession, Value), PageError> {
         let read = self.listed_child_frame(id).await;
         let listed = self.frame_sessions.lock().await.get(id).cloned();
-        if matches!(read, Err(PageError::Browser(_)))
+        // Asked only while the list read whole: on a page whose list is already unread, the
+        // answer can't make the scan whole and the extra round trip is only a wait.
+        if read.as_ref().is_err_and(not_found)
+            && !self.unresponsive_child_frame.load(Ordering::Relaxed)
             && let Some((parent, _)) = listed
             && self.left_page(&parent, id).await
         {
@@ -251,9 +261,12 @@ impl LivePage {
     /// it. A frame that only moved to another process or was replaced is still found there.
     async fn left_page(&self, parent: &ProtocolSession, id: &str) -> bool {
         matches!(
-            send(parent, "DOM.getFrameOwner", json!({"frameId": id})).await,
-            Err(PageError::Browser(message))
-                if message.contains("Frame with the given id was not found")
+            tokio::time::timeout(
+                LEFT_PAGE_TIMEOUT,
+                send(parent, "DOM.getFrameOwner", json!({"frameId": id})),
+            )
+            .await,
+            Ok(Err(error)) if not_found(&error)
         )
     }
     async fn listed_child_frame(&self, id: &str) -> Result<(ProtocolSession, Value), PageError> {
@@ -288,8 +301,7 @@ impl LivePage {
         id: String,
         deadline: Instant,
     ) -> Result<(FrameRef, Option<ProtocolSession>), PageError> {
-        let key = id.clone();
-        let inspected = tokio::time::timeout_at(
+        tokio::time::timeout_at(
             deadline,
             self.frame_operation(async {
                 // From the parent this list already holds: a lookup by id alone reads the
@@ -337,17 +349,7 @@ impl LivePage {
             }),
         )
         .await
-        .map_err(|_| PageError::Timeout)?;
-        match inspected {
-            Err(PageError::Browser(_))
-                if tokio::time::timeout_at(deadline, self.left_page(parent, &key))
-                    .await
-                    .unwrap_or(false) =>
-            {
-                Err(bad(FRAME_LEFT))
-            }
-            inspected => inspected,
-        }
+        .map_err(|_| PageError::Timeout)?
     }
     async fn scan_oopif_dom(
         &self,
@@ -385,9 +387,15 @@ impl LivePage {
                     origin,
                     id,
                 } => {
-                    let (frame, next_oopif) = self
-                        .inspect_child_frame(&parent, origin, id, deadline)
-                        .await?;
+                    let (frame, next_oopif) = match self
+                        .inspect_child_frame(&parent, origin, id.clone(), deadline)
+                        .await
+                    {
+                        Err(error) if not_found(&error) => {
+                            return Ok(ChildOutcome::Missing { parent, id });
+                        }
+                        inspected => inspected?,
+                    };
                     Ok(ChildOutcome::Inspected {
                         order,
                         frame,
@@ -458,6 +466,7 @@ impl LivePage {
         let mut active: FuturesUnordered<BoxFuture<'_, Result<ChildOutcome, PageError>>> =
             FuturesUnordered::new();
         let mut complete = true;
+        let mut missing = Vec::new();
 
         loop {
             if child_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -522,13 +531,26 @@ impl LivePage {
                         }
                     }
                 }
+                Ok(ChildOutcome::Missing { parent, id }) => missing.push((parent, id)),
                 Err(error) if is_fatal_child_error(&error) => return Err(error),
-                Err(error) if frame_left(&error) => {}
                 Err(_) => {
                     complete = false;
                 }
             }
         }
+
+        // A frame its parent's document listed and Chrome no longer finds may have left the page:
+        // its parent is asked, all at once, only when the rest of the list read whole; otherwise
+        // the list stays unread either way and the answer would only add a wait.
+        if !missing.is_empty() && complete {
+            let checks = missing
+                .iter()
+                .map(|(parent, id)| self.left_page(parent, id));
+            complete = join_all(checks).await.into_iter().all(|gone| gone);
+        } else if !missing.is_empty() {
+            complete = false;
+        }
+        let left = complete && !missing.is_empty();
 
         discovered.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
         let mut result = Vec::with_capacity(1 + discovered.len());
@@ -541,6 +563,7 @@ impl LivePage {
         Ok(FrameList {
             frames: result,
             complete,
+            left,
         })
     }
 }
@@ -561,6 +584,8 @@ enum ChildWork {
 }
 
 enum ChildOutcome {
+    /// Chrome no longer finds this frame its parent listed.
+    Missing { parent: ProtocolSession, id: String },
     Inspected {
         order: Vec<usize>,
         frame: FrameRef,
@@ -579,6 +604,11 @@ enum ChildOutcome {
 /// widget re-rendered), confirmed by that parent: it cannot block the page, so it is read, not
 /// unread.
 const FRAME_LEFT: &str = "Frame left the page";
+/// Chrome's answer for a frame id the asked document does not have. A frame that only moved to
+/// another process fails otherwise (its old session is gone), so it is never asked about.
+fn not_found(error: &PageError) -> bool {
+    matches!(error, PageError::Browser(message) if message.contains("Frame with the given id was not found"))
+}
 
 pub(crate) fn frame_left(error: &PageError) -> bool {
     matches!(error, PageError::Browser(message) if message == FRAME_LEFT)
@@ -2291,7 +2321,7 @@ mod tests {
             .map_err(|_| "poisoned")?
             .insert("rotated-ad".into());
         let list = page.scan_frames(None).await?;
-        assert!(list.complete);
+        assert!(list.complete && list.left);
         assert!(list.frames.iter().any(|f| f.frame_id == "recaptcha"));
         assert!(!list.frames.iter().any(|f| f.frame_id == "rotated-ad"));
         let recaptcha = list

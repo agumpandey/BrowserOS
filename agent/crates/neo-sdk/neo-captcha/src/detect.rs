@@ -534,28 +534,21 @@ async fn scan(
         top_url = probe.url;
     }
     let frames_budget = deadline.saturating_duration_since(Instant::now()) / 2;
-    let frames = match partial(
+    let (mut frames, mut left) = match partial(
         bounded(deadline, page.scan_frames(Some(frames_budget))).await,
         &mut complete,
     )? {
         Some(list) => {
             complete &= list.complete;
-            list.frames
+            (list.frames, list.left)
         }
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
-    let parents = partial(
+    let mut parents = partial(
         bounded(deadline, page.frame_parent_ids()).await,
         &mut complete,
     )?
     .unwrap_or_default();
-    let is_top = |frame: &FrameRef, probe: Option<&Probe>| {
-        probe.is_some_and(|p| p.top)
-            || (frames.first() == Some(frame)
-                && top_url
-                    .as_deref()
-                    .is_some_and(|url| same_document(url, &frame.url)))
-    };
     let mut probes = Vec::with_capacity(frames.len());
     for widget in &mut widgets {
         let w = &mut widget.challenge;
@@ -568,11 +561,15 @@ async fn scan(
     }
     let dom = dom_script(None);
     let mut child_probes: Vec<Option<Probe>> = (0..frames.len()).map(|_| None).collect();
-    let mut pending_children: VecDeque<(usize, &FrameRef)> = frames
-        .iter()
-        .enumerate()
-        .filter(|(_, frame)| !is_top(frame, None))
+    let top_frame = frames.first().filter(|frame| {
+        top_url
+            .as_deref()
+            .is_some_and(|url| same_document(url, &frame.url))
+    });
+    let mut pending_children: VecDeque<usize> = (0..frames.len())
+        .filter(|&index| top_frame != Some(&frames[index]))
         .collect();
+    let mut relisted = false;
     let mut active_children = FuturesUnordered::new();
     let mut child_complete = true;
     loop {
@@ -583,12 +580,13 @@ async fn scan(
             }
         } else {
             while active_children.len() < MAX_CONCURRENT_CHILD_SCANS
-                && let Some((index, frame)) = pending_children.pop_front()
+                && let Some(index) = pending_children.pop_front()
             {
+                let frame = frames[index].clone();
                 let child_deadline = (Instant::now() + CHILD_SCAN_TIMEOUT).min(deadline);
                 let dom_ref = dom.as_str();
                 active_children.push(async move {
-                    let probe = bounded(child_deadline, page.scan_dom(Some(frame), dom_ref))
+                    let probe = bounded(child_deadline, page.scan_dom(Some(&frame), dom_ref))
                         .await
                         .and_then(decode_probe);
                     match probe {
@@ -597,7 +595,7 @@ async fn scan(
                             if !probe.top && !probe.candidates.is_empty() {
                                 match bounded(
                                     child_deadline,
-                                    page.eval_in_frame_main(frame, VENDOR_GATE),
+                                    page.eval_in_frame_main(&frame, VENDOR_GATE),
                                 )
                                 .await
                                 .and_then(decode::<Gate>)
@@ -629,13 +627,67 @@ async fn scan(
             }
         }
         let Some(outcome) = active_children.next().await else {
+            // A frame that left may have been replaced by one the list never had (a widget
+            // re-rendered from about:blank, a sign-in frame redrawn): when the rest of the page
+            // read clean, read the list once more and scan only its new frames. A frame that
+            // leaves again counts as read. A scan already incomplete stays so without it, and so
+            // does one that already found an active CAPTCHA: it is solved whatever else the page
+            // holds, and the new frames would only add their wait.
+            let active = |widget: &Widget| widget.challenge.state == ChallengeState::Active;
+            let found = widgets.iter().any(active)
+                || child_probes
+                    .iter()
+                    .flatten()
+                    .any(|probe| probe.widgets.iter().any(active));
+            if left && !relisted && found {
+                complete = false;
+            }
+            if left
+                && !relisted
+                && !found
+                && complete
+                && child_complete
+                && Instant::now() < deadline
+            {
+                relisted = true;
+                let budget = deadline.saturating_duration_since(Instant::now()) / 2;
+                if let Some(list) = partial(
+                    bounded(deadline, page.scan_frames(Some(budget))).await,
+                    &mut complete,
+                )? {
+                    complete &= list.complete;
+                    for frame in list.frames {
+                        if !frames.iter().any(|known| known.frame_id == frame.frame_id) {
+                            pending_children.push_back(frames.len());
+                            frames.push(frame);
+                            child_probes.push(None);
+                        }
+                    }
+                    if let Some(listed) = partial(
+                        bounded(deadline, page.frame_parent_ids()).await,
+                        &mut complete,
+                    )? {
+                        parents = listed;
+                    }
+                }
+                continue;
+            }
             break;
         };
         let (index, probe, ok_complete) = outcome?;
+        // Only a frame that left the page is read with no probe.
+        left |= probe.is_none() && ok_complete;
         child_complete &= ok_complete;
         child_probes[index] = probe;
     }
     complete &= child_complete;
+    let is_top = |frame: &FrameRef, probe: Option<&Probe>| {
+        probe.is_some_and(|p| p.top)
+            || (frames.first() == Some(frame)
+                && top_url
+                    .as_deref()
+                    .is_some_and(|url| same_document(url, &frame.url)))
+    };
     for (frame, mut probe) in frames.iter().zip(child_probes) {
         if let Some(probe) = probe.as_mut().filter(|p| !p.top) {
             append_probe(
@@ -1205,6 +1257,9 @@ mod tests {
         frame_results: std::collections::HashMap<String, Value>,
         frame_delays: std::collections::HashMap<String, Duration>,
         frame_errors: std::collections::HashMap<String, PageError>,
+        /// What every frame list after the first returns.
+        later_frames: Option<Vec<FrameRef>>,
+        frame_lists: Mutex<usize>,
     }
 
     fn document(loader: &str) -> DocumentId {
@@ -1254,6 +1309,8 @@ mod tests {
                 frame_results: Default::default(),
                 frame_delays: Default::default(),
                 frame_errors: Default::default(),
+                later_frames: None,
+                frame_lists: Mutex::new(0),
             }
         }
 
@@ -1328,9 +1385,22 @@ mod tests {
         }
 
         async fn scan_frames(&self, _budget: Option<Duration>) -> Result<FrameList, PageError> {
+            let lists = {
+                let mut lists = self
+                    .frame_lists
+                    .lock()
+                    .map_err(|e| PageError::Browser(e.to_string()))?;
+                *lists += 1;
+                *lists
+            };
+            let frames = match &self.later_frames {
+                Some(later) if lists > 1 => later.clone(),
+                _ => self.frames().await?,
+            };
             Ok(FrameList {
-                frames: self.frames().await?,
+                frames,
                 complete: self.frames_complete,
+                left: false,
             })
         }
 
@@ -1432,6 +1502,60 @@ mod tests {
         let result = detect(&page, Duration::from_secs(2)).await?;
         assert!(result.complete);
         assert!(result.challenges.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_page_with_an_active_captcha_skips_the_second_frame_list()
+    -> Result<(), PageError> {
+        // An active check found is solved whatever else the page holds: a frame that left only keeps
+        // the scan incomplete, as before, and never costs a second list.
+        let mut page = FakePage::new(json!([widget("turnstile", "active")]));
+        page.frames
+            .push(frame("old", "https://ads.example.test/slot"));
+        page.frame_errors.insert(
+            "old".into(),
+            PageError::Browser("Frame left the page".into()),
+        );
+        page.later_frames = Some(vec![frame("new", "https://ads.example.test/slot")]);
+        let result = detect(&page, Duration::from_secs(2)).await?;
+        assert!(!result.complete);
+        assert_eq!(page.frame_lists.lock().map(|lists| *lists).ok(), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_frame_that_replaced_one_that_left_is_scanned() -> Result<(), PageError> {
+        // A check re-rendered after the frame list: its old frame left, its new one was never
+        // listed. Whatever the old frame was, the page must not read as clear.
+        let left = PageError::Browser("Frame left the page".into());
+        for url in [
+            "about:blank",
+            "https://login.example.test/signin",
+            "https://ads.example.test/slot",
+            "https://www.google.com/recaptcha/api2/anchor?k=key",
+            "https://newassets.hcaptcha.com/captcha/v1/hcaptcha.html#frame=checkbox",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2/av0/rcv/id/key/light/normal",
+        ] {
+            let mut page = FakePage::new(json!([]));
+            page.frames = vec![frame("old", url)];
+            page.frame_errors.insert("old".into(), left.clone());
+            page.later_frames = Some(vec![
+                frame("new", url),
+                frame(
+                    "anchor",
+                    "https://www.google.com/recaptcha/api2/anchor?k=key&sa=login",
+                ),
+            ]);
+            let result = detect(&page, Duration::from_secs(2)).await?;
+            assert!(
+                result
+                    .challenges
+                    .iter()
+                    .any(|c| c.kind == CaptchaKind::RecaptchaV2),
+                "{url}: {result:?}"
+            );
+        }
         Ok(())
     }
 
