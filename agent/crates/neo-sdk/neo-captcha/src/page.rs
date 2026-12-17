@@ -237,6 +237,26 @@ impl LivePage {
     /// in, admitted again from that list's parent when it was replaced or moved to another
     /// process since, else looked up by id. Never the whole page per frame.
     async fn child_frame(&self, id: &str) -> Result<(ProtocolSession, Value), PageError> {
+        let read = self.listed_child_frame(id).await;
+        let listed = self.frame_sessions.lock().await.get(id).cloned();
+        if matches!(read, Err(PageError::Browser(_)))
+            && let Some((parent, _)) = listed
+            && self.left_page(&parent, id).await
+        {
+            return Err(bad(FRAME_LEFT));
+        }
+        read
+    }
+    /// Whether frame `id` left the page: its parent's document, asked once more, no longer has
+    /// it. A frame that only moved to another process or was replaced is still found there.
+    async fn left_page(&self, parent: &ProtocolSession, id: &str) -> bool {
+        matches!(
+            send(parent, "DOM.getFrameOwner", json!({"frameId": id})).await,
+            Err(PageError::Browser(message))
+                if message.contains("Frame with the given id was not found")
+        )
+    }
+    async fn listed_child_frame(&self, id: &str) -> Result<(ProtocolSession, Value), PageError> {
         let listed = self.frame_sessions.lock().await.get(id).cloned();
         let Some((parent, listed)) = listed else {
             let session = self.frame(id).await?;
@@ -268,7 +288,8 @@ impl LivePage {
         id: String,
         deadline: Instant,
     ) -> Result<(FrameRef, Option<ProtocolSession>), PageError> {
-        tokio::time::timeout_at(
+        let key = id.clone();
+        let inspected = tokio::time::timeout_at(
             deadline,
             self.frame_operation(async {
                 // From the parent this list already holds: a lookup by id alone reads the
@@ -316,7 +337,17 @@ impl LivePage {
             }),
         )
         .await
-        .map_err(|_| PageError::Timeout)?
+        .map_err(|_| PageError::Timeout)?;
+        match inspected {
+            Err(PageError::Browser(_))
+                if tokio::time::timeout_at(deadline, self.left_page(parent, &key))
+                    .await
+                    .unwrap_or(false) =>
+            {
+                Err(bad(FRAME_LEFT))
+            }
+            inspected => inspected,
+        }
     }
     async fn scan_oopif_dom(
         &self,
@@ -492,6 +523,7 @@ impl LivePage {
                     }
                 }
                 Err(error) if is_fatal_child_error(&error) => return Err(error),
+                Err(error) if frame_left(&error) => {}
                 Err(_) => {
                     complete = false;
                 }
@@ -541,6 +573,15 @@ enum ChildOutcome {
         frame_id: String,
         root: Value,
     },
+}
+
+/// A frame that left the page after its parent's document listed it (an ad slot that rotated, a
+/// widget re-rendered), confirmed by that parent: it cannot block the page, so it is read, not
+/// unread.
+const FRAME_LEFT: &str = "Frame left the page";
+
+pub(crate) fn frame_left(error: &PageError) -> bool {
+    matches!(error, PageError::Browser(message) if message == FRAME_LEFT)
 }
 
 fn is_fatal_child_error(error: &PageError) -> bool {
@@ -988,6 +1029,7 @@ mod tests {
         child_urls: Mutex<HashMap<String, String>>,
         child_sessions_missing_frame: Mutex<HashSet<String>>,
         child_documents: Mutex<HashMap<String, Value>>,
+        removed: Mutex<HashSet<String>>,
         owners: Mutex<HashMap<String, i64>>,
         document: Mutex<Option<Value>>,
         top_document: Mutex<Option<Value>>,
@@ -1012,6 +1054,7 @@ mod tests {
                 child_urls: Mutex::new(HashMap::new()),
                 child_sessions_missing_frame: Mutex::new(HashSet::new()),
                 child_documents: Mutex::new(HashMap::new()),
+                removed: Mutex::new(HashSet::new()),
                 owners: Mutex::new(HashMap::new()),
                 document: Mutex::new(None),
                 top_document: Mutex::new(None),
@@ -1183,6 +1226,18 @@ mod tests {
                     return Err(CdpError::Protocol {
                         code: -32000,
                         message: "Frame with the given id does not belong to the target.".into(),
+                    });
+                }
+                "DOM.getFrameOwner"
+                    if self
+                        .removed
+                        .lock()
+                        .map_err(|_| CdpError::SessionGone)?
+                        .contains(params["frameId"].as_str().unwrap_or_default()) =>
+                {
+                    return Err(CdpError::Protocol {
+                        code: -32000,
+                        message: "Frame with the given id was not found.".into(),
                     });
                 }
                 "DOM.getFrameOwner" => {
@@ -2211,6 +2266,62 @@ mod tests {
         // Each document is read once by the scan itself, not again for each frame in it.
         assert_eq!(reads("s-page")?, 1);
         assert_eq!(reads("s-wrapper")?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_frame_that_left_the_page_before_its_lookup_keeps_the_list_complete()
+    -> TestResult {
+        let (native, page) = fixture();
+        *native.top_document.lock().map_err(|_| "poisoned")? = Some(json!({
+            "nodeType":9,"backendNodeId":1,
+            "children":[
+                {"nodeName":"IFRAME","frameId":"rotated-ad","backendNodeId":5},
+                {"nodeName":"IFRAME","frameId":"recaptcha","backendNodeId":6}
+            ]
+        }));
+        native
+            .owners
+            .lock()
+            .map_err(|_| "poisoned")?
+            .insert("recaptcha".into(), 6);
+        native
+            .removed
+            .lock()
+            .map_err(|_| "poisoned")?
+            .insert("rotated-ad".into());
+        let list = page.scan_frames(None).await?;
+        assert!(list.complete);
+        assert!(list.frames.iter().any(|f| f.frame_id == "recaptcha"));
+        assert!(!list.frames.iter().any(|f| f.frame_id == "rotated-ad"));
+        let recaptcha = list
+            .frames
+            .iter()
+            .find(|f| f.frame_id == "recaptcha")
+            .ok_or("recaptcha not listed")?
+            .clone();
+
+        // A listed frame that fails its scan reads as gone only when its parent no longer has it.
+        native
+            .session_failures
+            .lock()
+            .map_err(|_| "poisoned")?
+            .insert(
+                ("s-recaptcha".into(), "Page.getFrameTree".into()),
+                (false, CdpError::SessionGone),
+            );
+        let scan = page.scan_dom(Some(&recaptcha), DOM_PROBE).await;
+        assert!(
+            matches!(&scan, Err(error) if !frame_left(error)),
+            "{scan:?}"
+        );
+        native
+            .removed
+            .lock()
+            .map_err(|_| "poisoned")?
+            .insert("recaptcha".into());
+        let scan = page.scan_dom(Some(&recaptcha), DOM_PROBE).await;
+        assert!(matches!(&scan, Err(error) if frame_left(error)), "{scan:?}");
         Ok(())
     }
 

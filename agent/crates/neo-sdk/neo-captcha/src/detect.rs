@@ -13,7 +13,7 @@ const CHILD_SCAN_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_CONCURRENT_CHILD_SCANS: usize = 16;
 
 use super::{
-    page::CaptchaPage,
+    page::{CaptchaPage, frame_left},
     types::{
         CaptchaKind, Challenge, ChallengeState, Detection, FrameRef, PageError, Rect, ScanOutcome,
     },
@@ -621,6 +621,8 @@ async fn scan(
                             Ok((index, Some(probe), ok_complete))
                         }
                         Err(error @ (PageError::Closed | PageError::Cancelled)) => Err(error),
+                        // A frame that left the page after the list read it is read, not unread.
+                        Err(error) if frame_left(&error) => Ok((index, None, true)),
                         Err(_) => Ok((index, None, false)),
                     }
                 });
@@ -1202,6 +1204,7 @@ mod tests {
         parent_ids: std::collections::HashMap<String, String>,
         frame_results: std::collections::HashMap<String, Value>,
         frame_delays: std::collections::HashMap<String, Duration>,
+        frame_errors: std::collections::HashMap<String, PageError>,
     }
 
     fn document(loader: &str) -> DocumentId {
@@ -1250,6 +1253,7 @@ mod tests {
                 parent_ids: Default::default(),
                 frame_results: Default::default(),
                 frame_delays: Default::default(),
+                frame_errors: Default::default(),
             }
         }
 
@@ -1293,6 +1297,9 @@ mod tests {
             if let Some(frame) = frame {
                 if let Some(delay) = self.frame_delays.get(&frame.frame_id).copied() {
                     tokio::time::sleep(delay).await;
+                }
+                if let Some(error) = self.frame_errors.get(&frame.frame_id) {
+                    return Err(error.clone());
                 }
                 return self
                     .frame_results
@@ -1391,6 +1398,41 @@ mod tests {
 
     async fn scan(page: &FakePage) -> Result<Detection, PageError> {
         detect(page, Duration::from_secs(2)).await
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_frame_that_left_the_page_before_its_scan_is_read() -> Result<(), PageError>
+    {
+        // Only the page's own confirmation that a frame left counts: a frame that moved to
+        // another process, or failed, is unread.
+        let left = PageError::Browser("Frame left the page".into());
+        let moved = PageError::Browser("Frame 9F is no longer part of page PageId(3)".into());
+        for (error, complete) in [(left, true), (moved, false)] {
+            let mut page = FakePage::recaptcha(false);
+            for slot in [
+                frame("slot", "about:blank"),
+                frame("ad", "https://ads.example.test/slot"),
+            ] {
+                page.frame_errors
+                    .insert(slot.frame_id.clone(), error.clone());
+                page.frames.push(slot);
+            }
+            let result = detect(&page, Duration::from_secs(2)).await?;
+            assert_eq!(result.complete, complete, "{error:?}");
+            assert_eq!(result.challenges.len(), 1);
+            assert_eq!(result.challenges[0].kind, CaptchaKind::RecaptchaV2);
+        }
+        // With no CAPTCHA on the page, a frame that left it does not keep the scan open.
+        let mut page = FakePage::new(json!([]));
+        page.frames = vec![frame("ad", "https://ads.example.test/slot")];
+        page.frame_errors.insert(
+            "ad".into(),
+            PageError::Browser("Frame left the page".into()),
+        );
+        let result = detect(&page, Duration::from_secs(2)).await?;
+        assert!(result.complete);
+        assert!(result.challenges.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
